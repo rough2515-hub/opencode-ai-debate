@@ -39,6 +39,7 @@ import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
+import { SessionDebate } from "./debate"
 import { Shell } from "@/shell/shell"
 import { ShellID } from "@/tool/shell/id"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
@@ -78,6 +79,28 @@ const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested struc
 const log = Log.create({ service: "session.prompt" })
 const elog = EffectLogger.create({ service: "session.prompt" })
 
+function isAIDebateMessage(msg: MessageV2.WithParts) {
+  return (
+    msg.info.role === "assistant" &&
+    msg.parts.some((part) => part.type === "text" && part.synthetic && part.ignored && part.metadata?.aiDebate)
+  )
+}
+
+function debateTurnText(event: SessionDebate.DebateTurnEvent) {
+  const index = event.turns.length
+  return [
+    `### ${event.title}`,
+    event.status ? `Status: ${event.status}` : undefined,
+    "",
+    `**Turn ${index} · ${event.turn.role}**`,
+    `Model: ${event.turn.model}`,
+    "",
+    SessionDebate.stripMarkers(event.turn.text),
+  ]
+    .filter((line) => line !== undefined)
+    .join("\n")
+}
+
 export interface Interface {
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
   readonly prompt: (input: PromptInput) => Effect.Effect<MessageV2.WithParts>
@@ -114,10 +137,57 @@ export const layer = Layer.effect(
     const state = yield* SessionRunState.Service
     const revert = yield* SessionRevert.Service
     const summary = yield* SessionSummary.Service
+    const debate = yield* SessionDebate.Service
     const sys = yield* SystemPrompt.Service
     const llm = yield* LLM.Service
     const runner = Effect.fn("SessionPrompt.runner")(function* () {
       return yield* EffectBridge.make()
+    })
+    const publishDebateMessage = Effect.fn("SessionPrompt.publishDebateMessage")(function* (input: {
+      sessionID: SessionID
+      parentID: MessageID
+      agent: Agent.Info
+      model: Provider.Model
+      variant?: string
+      event: SessionDebate.DebateTurnEvent
+      metadata: Record<string, unknown>
+    }) {
+      const ctx = yield* InstanceState.context
+      const time = Date.now()
+      const message: MessageV2.Assistant = yield* sessions.updateMessage({
+        id: MessageID.ascending(),
+        role: "assistant",
+        parentID: input.parentID,
+        sessionID: input.sessionID,
+        mode: input.agent.name,
+        agent: input.agent.name,
+        variant: input.variant,
+        path: { cwd: ctx.directory, root: ctx.worktree },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        modelID: input.model.id,
+        providerID: input.model.providerID,
+        finish: "stop",
+        time: { created: time, completed: time },
+      })
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        sessionID: input.sessionID,
+        messageID: message.id,
+        type: "text",
+        text: debateTurnText(input.event),
+        synthetic: true,
+        ignored: true,
+        metadata: {
+          aiDebate: {
+            ...input.metadata,
+            turn: input.event.turns.length,
+            role: input.event.turn.role,
+            model: input.event.turn.model,
+            status: input.event.status,
+          },
+        },
+      })
     })
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
@@ -425,6 +495,53 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             return run.promise(
               Effect.gen(function* () {
                 const ctx = context(args, options)
+                const review = yield* debate.reviewTool({
+                  sessionID: ctx.sessionID,
+                  agent: input.agent,
+                  model: input.model,
+                  tool: item.id,
+                  args,
+                  messages: input.messages,
+                  onTurn: (event) =>
+                    publishDebateMessage({
+                      sessionID: ctx.sessionID,
+                      parentID: input.processor.message.parentID,
+                      agent: input.agent,
+                      model: input.model,
+                      variant: input.processor.message.variant,
+                      event,
+                      metadata: {
+                        type: "tool",
+                        tool: item.id,
+                      },
+                    }),
+                })
+                if (review?.displayText.trim()) {
+                  log.info("AI tool debate completed", {
+                    tool: item.id,
+                    approved: review.approved,
+                    turns: review.transcript ? review.transcript.split("\n### ").length : 0,
+                  })
+                }
+                if (review && !review.approved) {
+                  return {
+                    title: "AI debate review rejected",
+                    output: [
+                      "AI debate reviewer rejected this modification before execution.",
+                      "",
+                      review.reason,
+                      "",
+                      "Debate transcript:",
+                      review.transcript,
+                    ].join("\n"),
+                    metadata: {
+                      aiDebate: {
+                        approved: false,
+                        reason: review.reason,
+                      },
+                    },
+                  }
+                }
                 yield* plugin.trigger(
                   "tool.execute.before",
                   { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
@@ -1390,7 +1507,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
     )
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
-      const match = yield* sessions.findMessage(sessionID, (m) => m.info.role !== "user")
+      const match = yield* sessions.findMessage(sessionID, (m) => m.info.role !== "user" && !isAIDebateMessage(m))
       if (Option.isSome(match)) return match.value
       const msgs = yield* sessions.messages({ sessionID, limit: 1 })
       if (msgs.length > 0) return msgs[0]
@@ -1417,9 +1534,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           let tasks: (MessageV2.CompactionPart | MessageV2.SubtaskPart)[] = []
           for (let i = msgs.length - 1; i >= 0; i--) {
             const msg = msgs[i]
+            const debateMessage = isAIDebateMessage(msg)
             if (!lastUser && msg.info.role === "user") lastUser = msg.info
-            if (!lastAssistant && msg.info.role === "assistant") lastAssistant = msg.info
-            if (!lastFinished && msg.info.role === "assistant" && msg.info.finish) lastFinished = msg.info
+            if (!lastAssistant && msg.info.role === "assistant" && !debateMessage) lastAssistant = msg.info
+            if (!lastFinished && msg.info.role === "assistant" && msg.info.finish && !debateMessage)
+              lastFinished = msg.info
             if (lastUser && lastFinished) break
             const task = msg.parts.filter((part) => part.type === "compaction" || part.type === "subtask")
             if (task && !lastFinished) tasks.push(...task)
@@ -1497,50 +1616,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           const isLastStep = step >= maxSteps
           msgs = yield* insertReminders({ messages: msgs, agent, session })
 
-          const msg: MessageV2.Assistant = {
-            id: MessageID.ascending(),
-            parentID: lastUser.id,
-            role: "assistant",
-            mode: agent.name,
-            agent: agent.name,
-            variant: lastUser.model.variant,
-            path: { cwd: ctx.directory, root: ctx.worktree },
-            cost: 0,
-            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-            modelID: model.id,
-            providerID: model.providerID,
-            time: { created: Date.now() },
-            sessionID,
-          }
-          yield* sessions.updateMessage(msg)
-          const handle = yield* processor.create({
-            assistantMessage: msg,
-            sessionID,
-            model,
-          })
-
+          let instructionMessageID: MessageID | undefined
           const outcome: "break" | "continue" = yield* Effect.gen(function* () {
             const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
-
-            const tools = yield* resolveTools({
-              agent,
-              session,
-              model,
-              tools: lastUser.tools,
-              processor: handle,
-              bypassAgentCheck,
-              messages: msgs,
-            })
-
-            if (lastUser.format?.type === "json_schema") {
-              tools["StructuredOutput"] = createStructuredOutputTool({
-                schema: lastUser.format.schema,
-                onSuccess(output) {
-                  structured = output
-                },
-              })
-            }
 
             if (step === 1)
               yield* summary.summarize({ sessionID, messageID: lastUser.id }).pipe(Effect.ignore, Effect.forkIn(scope))
@@ -1574,6 +1653,73 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             const system = [...env, ...instructions, ...(skills ? [skills] : [])]
             const format = lastUser.format ?? { type: "text" as const }
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
+            if (step === 1) {
+              const debateResult = yield* debate.beforeResponse({
+                sessionID,
+                agent,
+                model,
+                system,
+                messages: modelMsgs,
+                onTurn: (event) =>
+                  publishDebateMessage({
+                    sessionID,
+                    parentID: lastUser.id,
+                    agent,
+                    model,
+                    variant: lastUser.model.variant,
+                    event,
+                    metadata: {
+                      type: "initial",
+                    },
+                  }),
+              })
+              if (debateResult) {
+                system.push(debateResult.systemContext)
+              }
+            }
+
+            const msg: MessageV2.Assistant = {
+              id: MessageID.ascending(),
+              parentID: lastUser.id,
+              role: "assistant",
+              mode: agent.name,
+              agent: agent.name,
+              variant: lastUser.model.variant,
+              path: { cwd: ctx.directory, root: ctx.worktree },
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              modelID: model.id,
+              providerID: model.providerID,
+              time: { created: Date.now() },
+              sessionID,
+            }
+            yield* sessions.updateMessage(msg)
+            const handle = yield* processor.create({
+              assistantMessage: msg,
+              sessionID,
+              model,
+            })
+            instructionMessageID = handle.message.id
+
+            const tools = yield* resolveTools({
+              agent,
+              session,
+              model,
+              tools: lastUser.tools,
+              processor: handle,
+              bypassAgentCheck,
+              messages: msgs,
+            })
+
+            if (lastUser.format?.type === "json_schema") {
+              tools["StructuredOutput"] = createStructuredOutputTool({
+                schema: lastUser.format.schema,
+                onSuccess(output) {
+                  structured = output
+                },
+              })
+            }
+
             const result = yield* handle.process({
               user: lastUser,
               agent,
@@ -1617,7 +1763,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               })
             }
             return "continue" as const
-          }).pipe(Effect.ensuring(instruction.clear(handle.message.id)))
+          }).pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                if (instructionMessageID) yield* instruction.clear(instructionMessageID)
+              }),
+            ),
+          )
           if (outcome === "break") break
           continue
         }
@@ -1793,6 +1945,7 @@ export const defaultLayer = Layer.suspend(() =>
         Agent.defaultLayer,
         SystemPrompt.defaultLayer,
         LLM.defaultLayer,
+        SessionDebate.defaultLayer,
         Bus.layer,
         CrossSpawnSpawner.defaultLayer,
       ),

@@ -287,6 +287,30 @@ export const Info = Schema.Struct({
       continue_loop_on_deny: Schema.optional(Schema.Boolean).annotate({
         description: "Continue the agent loop when a tool call is denied",
       }),
+      ai_debate: Schema.optional(
+        Schema.Struct({
+          enabled: Schema.optional(Schema.Boolean).annotate({
+            description: "Enable main/reviewer model debate before acting and before configured mutation tools.",
+          }),
+          reviewer_model: Schema.optional(ConfigModelID).annotate({
+            description: "Reviewer model in provider/model format, eg anthropic/claude-opus-4-7.",
+          }),
+          max_turns: Schema.optional(PositiveInt).annotate({
+            description: "Maximum debate turns before the first action. Capped at 100.",
+          }),
+          tool_max_turns: Schema.optional(PositiveInt).annotate({
+            description: "Maximum debate turns before each reviewed tool execution. Capped at 100.",
+          }),
+          tools: Schema.optional(Schema.mutable(Schema.Array(Schema.String))).annotate({
+            description: "Tool IDs that require reviewer approval before execution.",
+          }),
+          use_claude_sdk: Schema.optional(Schema.Boolean).annotate({
+            description: "Use Claude Agent SDK for debate calls when the debate model is a Claude model.",
+          }),
+        }),
+      ).annotate({
+        description: "Experimental AI debate workflow with a main model and reviewer model.",
+      }),
       mcp_timeout: Schema.optional(PositiveInt).annotate({
         description: "Timeout in milliseconds for model context protocol (MCP) requests",
       }),

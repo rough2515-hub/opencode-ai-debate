@@ -855,7 +855,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         parts: [],
       }
       for (const part of msg.parts) {
-        if (part.type === "text")
+        if (part.type === "text" && !part.ignored)
           assistantMessage.parts.push({
             type: "text",
             text: part.text,

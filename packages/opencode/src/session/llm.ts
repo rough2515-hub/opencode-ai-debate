@@ -33,6 +33,13 @@ type Result = Awaited<ReturnType<typeof streamText>>
 const mergeOptions = (target: Record<string, any>, source: Record<string, any> | undefined): Record<string, any> =>
   mergeDeep(target, source ?? {}) as Record<string, any>
 
+function smallVariantOptions(variant: Record<string, any> | undefined) {
+  if (!variant) return {}
+  return Object.fromEntries(
+    Object.entries(variant).filter(([key]) => key === "serviceTier" || key === "speed"),
+  )
+}
+
 export type StreamInput = {
   user: MessageV2.User
   sessionID: string
@@ -127,10 +134,9 @@ const live: Layer.Layer<
         system.push(header, rest.join("\n"))
       }
 
-      const variant =
-        !input.small && input.model.variants && input.user.model.variant
-          ? input.model.variants[input.user.model.variant]
-          : {}
+      const selectedVariant =
+        input.model.variants && input.user.model.variant ? input.model.variants[input.user.model.variant] : {}
+      const variant = input.small ? smallVariantOptions(selectedVariant) : selectedVariant
       const base = input.small
         ? ProviderTransform.smallOptions(input.model)
         : ProviderTransform.options({
@@ -387,6 +393,7 @@ const live: Layer.Layer<
           ...headers,
         },
         maxRetries: input.retries ?? 0,
+        allowSystemInMessages: true,
         messages,
         model: wrapLanguageModel({
           model: language,

@@ -23,6 +23,102 @@ const ALLOWED_MODELS = new Set([
   "gpt-5.4-mini",
 ])
 
+type JsonRecord = Record<string, any>
+
+function isRecord(value: unknown): value is JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content.trim()
+  if (!Array.isArray(content)) return ""
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part
+      if (!isRecord(part)) return ""
+      if (typeof part.text === "string") return part.text
+      return ""
+    })
+    .filter(Boolean)
+    .join("\n")
+    .trim()
+}
+
+export function normalizeCodexRequestPayload(payload: unknown): unknown {
+  if (!isRecord(payload)) return payload
+
+  const normalized: JsonRecord = { ...payload }
+  if (typeof normalized.model === "string" && normalized.model.endsWith("-fast")) {
+    normalized.model = normalized.model.slice(0, -"-fast".length)
+    normalized.service_tier ??= "priority"
+  }
+
+  normalized.store = false
+  delete normalized.max_output_tokens
+  delete normalized.max_tokens
+  delete normalized.max_completion_tokens
+  delete normalized.temperature
+
+  const hasInstructions = typeof normalized.instructions === "string" && normalized.instructions.trim() !== ""
+  if (!hasInstructions) {
+    const input = Array.isArray(normalized.input) ? [...normalized.input] : []
+    const instructionIndex = input.findIndex((item) => {
+      if (!isRecord(item)) return false
+      return item.role === "developer" || item.role === "system"
+    })
+    const instructionItem = instructionIndex >= 0 ? input[instructionIndex] : undefined
+    if (isRecord(instructionItem)) {
+      const text = contentText(instructionItem.content)
+      if (text) {
+        normalized.instructions = text
+        input.splice(instructionIndex, 1)
+        normalized.input = input
+      }
+    }
+    normalized.instructions ??= "You are a helpful assistant."
+  }
+
+  if (!Array.isArray(normalized.input) || normalized.input.length === 0) {
+    normalized.input = [{ role: "user", content: "" }]
+  }
+
+  if (typeof normalized.model === "string" && normalized.model.includes("gpt-5")) {
+    const reasoning = isRecord(normalized.reasoning) ? { ...normalized.reasoning } : undefined
+    if (reasoning?.effort && !reasoning.summary) {
+      reasoning.summary = "auto"
+      normalized.reasoning = reasoning
+    }
+
+    const include = Array.isArray(normalized.include) ? [...normalized.include] : []
+    if (!include.includes("reasoning.encrypted_content")) {
+      include.push("reasoning.encrypted_content")
+      normalized.include = include
+    }
+  }
+
+  return normalized
+}
+
+export function normalizeCodexRequestBody(body: BodyInit | null | undefined): BodyInit | null | undefined {
+  if (body === undefined || body === null) return body
+
+  let text: string | undefined
+  if (typeof body === "string") {
+    text = body
+  } else if (body instanceof Uint8Array) {
+    text = Buffer.from(body).toString("utf8")
+  } else if (body instanceof ArrayBuffer) {
+    text = Buffer.from(body).toString("utf8")
+  }
+  if (!text) return body
+
+  try {
+    return JSON.stringify(normalizeCodexRequestPayload(JSON.parse(text)))
+  } catch {
+    return body
+  }
+}
+
 interface PkceCodes {
   verifier: string
   challenge: string
@@ -479,9 +575,14 @@ export async function CodexAuthPlugin(input: PluginInput): Promise<Hooks> {
               parsed.pathname.includes("/v1/responses") || parsed.pathname.includes("/chat/completions")
                 ? new URL(CODEX_API_ENDPOINT)
                 : parsed
+            const body = url === parsed ? init?.body : normalizeCodexRequestBody(init?.body)
+            if (body !== init?.body) {
+              headers.set("Content-Type", "application/json")
+            }
 
             return fetch(url, {
               ...init,
+              body,
               headers,
             })
           },

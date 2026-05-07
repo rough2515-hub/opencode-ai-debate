@@ -3,6 +3,8 @@ import {
   parseJwtClaims,
   extractAccountIdFromClaims,
   extractAccountId,
+  normalizeCodexRequestBody,
+  normalizeCodexRequestPayload,
   type IdTokenClaims,
 } from "../../src/plugin/codex"
 
@@ -13,6 +15,74 @@ function createTestJwt(payload: object): string {
 }
 
 describe("plugin.codex", () => {
+  describe("normalizeCodexRequestPayload", () => {
+    test("promotes developer input to instructions for Codex responses", () => {
+      const payload = normalizeCodexRequestPayload({
+        model: "gpt-5.5",
+        input: [
+          {
+            role: "developer",
+            content: "You are a title generator.",
+          },
+          {
+            role: "user",
+            content: [{ type: "input_text", text: "Hello" }],
+          },
+        ],
+        store: true,
+        reasoning: { effort: "low" },
+      }) as Record<string, any>
+
+      expect(payload.instructions).toBe("You are a title generator.")
+      expect(payload.store).toBe(false)
+      expect(payload.input).toHaveLength(1)
+      expect(payload.input[0].role).toBe("user")
+      expect(payload.reasoning.summary).toBe("auto")
+      expect(payload.include).toContain("reasoning.encrypted_content")
+    })
+
+    test("maps fast aliases to base model plus priority service tier", () => {
+      const payload = normalizeCodexRequestPayload({
+        model: "gpt-5.5-fast",
+        instructions: "Test",
+        input: [{ role: "user", content: "Hello" }],
+      }) as Record<string, any>
+
+      expect(payload.model).toBe("gpt-5.5")
+      expect(payload.service_tier).toBe("priority")
+    })
+
+    test("omits parameters unsupported by ChatGPT Codex backend", () => {
+      const payload = normalizeCodexRequestPayload({
+        model: "gpt-5.5",
+        instructions: "Test",
+        input: [{ role: "user", content: "Hello" }],
+        max_output_tokens: 4096,
+        max_tokens: 4096,
+        max_completion_tokens: 4096,
+        temperature: 0.2,
+      }) as Record<string, any>
+
+      expect(payload.max_output_tokens).toBeUndefined()
+      expect(payload.max_tokens).toBeUndefined()
+      expect(payload.max_completion_tokens).toBeUndefined()
+      expect(payload.temperature).toBeUndefined()
+    })
+
+    test("normalizes serialized request bodies", () => {
+      const body = normalizeCodexRequestBody(
+        JSON.stringify({
+          model: "gpt-5.5",
+          input: [{ role: "developer", content: [{ type: "input_text", text: "System" }] }],
+        }),
+      ) as string
+      const payload = JSON.parse(body)
+
+      expect(payload.instructions).toBe("System")
+      expect(payload.input).toEqual([{ role: "user", content: "" }])
+    })
+  })
+
   describe("parseJwtClaims", () => {
     test("parses valid JWT with claims", () => {
       const payload = { email: "test@example.com", chatgpt_account_id: "acc-123" }

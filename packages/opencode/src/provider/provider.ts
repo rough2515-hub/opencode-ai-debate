@@ -984,6 +984,24 @@ function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
   return result
 }
 
+function normalizeModelCost(model: Model) {
+  model.cost ??= {
+    input: 0,
+    output: 0,
+    cache: { read: 0, write: 0 },
+  }
+  model.cost.input ??= 0
+  model.cost.output ??= 0
+  model.cost.cache ??= { read: 0, write: 0 }
+  model.cost.cache.read ??= 0
+  model.cost.cache.write ??= 0
+  if (model.cost.experimentalOver200K) {
+    model.cost.experimentalOver200K.cache ??= { read: 0, write: 0 }
+    model.cost.experimentalOver200K.cache.read ??= 0
+    model.cost.experimentalOver200K.cache.write ??= 0
+  }
+}
+
 function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model): Model {
   const base: Model = {
     id: ModelID.make(model.id),
@@ -1362,6 +1380,7 @@ const layer: Layer.Layer<
           const configProvider = cfg.provider?.[providerID]
 
           for (const [modelID, model] of Object.entries(provider.models)) {
+            normalizeModelCost(model)
             model.api.id = model.api.id ?? model.id ?? modelID
             if (
               modelID === "gpt-5-chat-latest" ||
